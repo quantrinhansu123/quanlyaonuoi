@@ -41,7 +41,7 @@ export function metricsPatchFromLogs(cycle, logs, harvests) {
     expected_yield: expectedYield,
     actual_yield: harvestPatch.actual_yield,
     harvest_done: harvestPatch.harvest_done,
-    status: harvestPatch.harvest_done ? 'CT' : newCurrentFish > 0 ? 'CC' : 'CT',
+    status: harvestPatch.status,
     fcr: harvestPatch.fcr ?? fcr,
   };
 }

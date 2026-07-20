@@ -144,8 +144,11 @@ export function harvestSyncPatchFromRecords(cycle, harvests) {
   let status = cycle.status || 'CT';
   if (isFullyDone) {
     status = 'CT';
-  } else if (totalActualYield > 0) {
+  } else if (totalActualYield > 0 || (Number(current_fish) || 0) > 0) {
+    // CC: đang nuôi hoặc thu một phần (kể cả khi current_fish = 0 nhưng còn phiếu thu).
     status = 'CC';
+  } else {
+    status = 'CT';
   }
 
   const notes = cycle.notes;
