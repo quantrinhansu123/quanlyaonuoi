@@ -386,7 +386,7 @@ export default function PondManageView({
             <TabsContent value="lab" className="p-4 sm:p-6 mt-0">
               <PondLabTestPanel
                 pond={pond}
-                cycles={cycles}
+                pondOptions={[pond, ...siblingPonds].filter(Boolean)}
                 selectedCycleId={selectedCycleId}
                 canEditDelete={canEditDelete}
               />

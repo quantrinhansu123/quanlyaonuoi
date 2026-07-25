@@ -1644,11 +1644,14 @@ export default function Ponds() {
       <PondLabTestDialog
         open={Boolean(labTestPond)}
         pond={labTestPond}
-        cycles={(() => {
-          const list = Array.isArray(labTestPond?.pond_cycles) ? [...labTestPond.pond_cycles] : [];
-          const ac = labTestPond?.active_cycle;
-          if (ac?.id && !list.some((c) => String(c.id) === String(ac.id))) list.push(ac);
-          return list;
+        pondOptions={(() => {
+          if (!labTestPond) return [];
+          const hid = labTestPond.household_id || labTestPond.households?.id || null;
+          const sameHousehold = (scopedPonds || []).filter((p) => {
+            const h = p.household_id || p.households?.id || null;
+            return hid && h && String(h) === String(hid);
+          });
+          return sameHousehold.length > 1 ? sameHousehold : scopedPonds || [];
         })()}
         selectedCycleId={labTestPond?.active_cycle?.id || ''}
         canEditDelete={canEditDelete}

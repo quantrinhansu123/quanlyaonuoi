@@ -14,6 +14,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { formatSupabaseError } from '@/lib/supabaseErrors';
+import { pickActiveCycle } from '@/lib/pondCycleHelpers';
 import {
   DEFAULT_LAB_CUSTOMER,
   DEFAULT_LAB_NAME,
@@ -26,6 +27,36 @@ import {
   normalizeAnalyteResultInput,
 } from '@/lib/pondLabTestAnalytes';
 import { cn } from '@/lib/utils';
+
+export function normalizePondCycles(p) {
+  if (!p) return [];
+  const list = Array.isArray(p.pond_cycles) ? [...p.pond_cycles] : [];
+  const ac = p.active_cycle;
+  if (ac?.id && !list.some((c) => String(c.id) === String(ac.id))) list.push(ac);
+  return list;
+}
+
+export function pondChoiceLabel(p) {
+  if (!p) return '—';
+  const code = p.code || '—';
+  const owner = p.owner_name || p.households?.name || '';
+  const agency = p.agency_code || '';
+  return [code, owner, agency ? `ĐL ${agency}` : ''].filter(Boolean).join(' · ');
+}
+
+function sampleInfoForPond(p) {
+  if (!p) return '';
+  const owner = p.owner_name || p.households?.name || '';
+  const code = p.code || '';
+  if (owner && code) return `Mẫu cá – ${owner}, ${code}`;
+  if (code) return `Mẫu cá – ${code}`;
+  return owner ? `Mẫu cá – ${owner}` : '';
+}
+
+function addressForPond(p) {
+  if (!p) return '';
+  return String(p.location || p.households?.address || '').trim();
+}
 
 function cycleChoiceLine(c, cycles) {
   if (!c) return '';
@@ -41,16 +72,26 @@ function cycleChoiceLine(c, cycles) {
   return parts.join(' · ');
 }
 
-function emptyForm(pond, cycleId) {
+/** Các trường tự điền khi chọn ao / chu kỳ. */
+export function autoFieldsFromPond(p, cycleId) {
+  const cycles = normalizePondCycles(p);
+  const cid = cycleId || pickActiveCycle(cycles)?.id || '';
+  return {
+    pond_id: p?.id ? String(p.id) : '',
+    sample_info: sampleInfoForPond(p),
+    address: addressForPond(p),
+    pond_cycle_id: cid ? String(cid) : '',
+  };
+}
+
+function emptyForm(p, cycleId) {
   const today = format(new Date(), 'yyyy-MM-dd');
   return {
     id: null,
-    pond_cycle_id: cycleId ? String(cycleId) : '',
+    ...autoFieldsFromPond(p, cycleId),
     report_code: '',
     lab_name: DEFAULT_LAB_NAME,
     customer_name: DEFAULT_LAB_CUSTOMER,
-    sample_info: pond?.owner_name ? `Mẫu cá – ${pond.owner_name}, ${pond?.code || ''}` : '',
-    address: pond?.location || '',
     sample_received_date: today,
     result_date: today,
     analytes: defaultAnalyteResults(),
@@ -58,22 +99,83 @@ function emptyForm(pond, cycleId) {
   };
 }
 
+async function resolvePondWithCycles(pondId, pondOptions) {
+  const fromList = (pondOptions || []).find((x) => String(x.id) === String(pondId));
+  const cyclesFromList = normalizePondCycles(fromList);
+  if (fromList && cyclesFromList.length > 0) {
+    return { pond: fromList, cycles: cyclesFromList };
+  }
+  if (fromList) {
+    const full = await base44.entities.Pond.getWithCycles(pondId);
+    return { pond: full || fromList, cycles: normalizePondCycles(full || fromList) };
+  }
+  const full = await base44.entities.Pond.getWithCycles(pondId);
+  return { pond: full, cycles: normalizePondCycles(full) };
+}
+
 export default function PondLabTestPanel({
   pond,
-  cycles = [],
+  pondOptions = [],
+  onActivePondChange,
   selectedCycleId = '',
   canEditDelete = false,
   compact = false,
 }) {
+  const [activePond, setActivePond] = useState(pond);
+  const [activeCycles, setActiveCycles] = useState(() => normalizePondCycles(pond));
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState(() => emptyForm(pond, selectedCycleId));
+  const [formCycles, setFormCycles] = useState(() => normalizePondCycles(pond));
+
+  const selectablePonds = useMemo(() => {
+    const map = new Map();
+    for (const p of [pond, ...pondOptions, activePond].filter(Boolean)) {
+      map.set(String(p.id), p);
+    }
+    return [...map.values()].sort((a, b) => String(a.code || '').localeCompare(String(b.code || ''), 'vi'));
+  }, [pond, pondOptions, activePond]);
+
+  const showPondPicker = selectablePonds.length > 1;
+
+  useEffect(() => {
+    if (!pond?.id) return;
+    setActivePond(pond);
+    setActiveCycles(normalizePondCycles(pond));
+  }, [pond?.id]);
+
+  const applyActivePond = useCallback(
+    async (pondId, { syncForm = false, cycleId } = {}) => {
+      const resolved = await resolvePondWithCycles(pondId, selectablePonds);
+      if (!resolved.pond) return;
+      setActivePond(resolved.pond);
+      setActiveCycles(resolved.cycles);
+      onActivePondChange?.(resolved.pond);
+      if (syncForm) {
+        const auto = autoFieldsFromPond(resolved.pond, cycleId ?? pickActiveCycle(resolved.cycles)?.id);
+        setForm((prev) => ({
+          ...prev,
+          ...auto,
+          report_code: prev.report_code,
+          lab_name: prev.lab_name,
+          customer_name: prev.customer_name,
+          sample_received_date: prev.sample_received_date,
+          result_date: prev.result_date,
+          analytes: prev.analytes,
+          notes: prev.notes,
+        }));
+        setFormCycles(resolved.cycles);
+      }
+    },
+    [selectablePonds, onActivePondChange]
+  );
 
   const loadRecords = useCallback(async () => {
-    if (!pond?.id) {
+    const pid = activePond?.id;
+    if (!pid) {
       setRecords([]);
       setLoading(false);
       return;
@@ -81,29 +183,30 @@ export default function PondLabTestPanel({
     setLoading(true);
     setError('');
     try {
-      const rows = await base44.entities.PondLabTest.filter({ pond_id: pond.id }, '-result_date', 100);
+      const rows = await base44.entities.PondLabTest.filter({ pond_id: pid }, '-result_date', 100);
       setRecords(rows || []);
     } catch (e) {
       setError(formatSupabaseError(e));
       setRecords([]);
     }
     setLoading(false);
-  }, [pond?.id]);
+  }, [activePond?.id]);
 
   useEffect(() => {
     void loadRecords();
   }, [loadRecords]);
 
+  const cyclesForForm = formOpen && form.id ? activeCycles : formCycles.length ? formCycles : activeCycles;
+
   const cycleItems = useMemo(
     () => [
       { value: '__none__', label: '— Không gắn chu kỳ —' },
-      ...cycles.map((c) => ({
+      ...cyclesForForm.map((c) => ({
         value: String(c.id),
-        label: cycleChoiceLine(c, cycles),
-        cycle: c,
+        label: cycleChoiceLine(c, cyclesForForm),
       })),
     ],
-    [cycles]
+    [cyclesForForm]
   );
 
   const selectedCycleValue = form.pond_cycle_id ? String(form.pond_cycle_id) : '__none__';
@@ -112,13 +215,22 @@ export default function PondLabTestPanel({
     if (!form.pond_cycle_id) return '— Không gắn chu kỳ —';
     const it = cycleItems.find((x) => x.value === String(form.pond_cycle_id));
     if (it?.label) return it.label;
-    const c = cycles.find((x) => String(x.id) === String(form.pond_cycle_id));
-    if (c) return cycleChoiceLine(c, cycles);
+    const c = cyclesForForm.find((x) => String(x.id) === String(form.pond_cycle_id));
+    if (c) return cycleChoiceLine(c, cyclesForForm);
     return 'Chu kỳ đã chọn';
-  }, [form.pond_cycle_id, cycleItems, cycles]);
+  }, [form.pond_cycle_id, cycleItems, cyclesForForm]);
+
+  const formPondId = form.pond_id || activePond?.id || '';
+  const formPondLabel = useMemo(() => {
+    const p = selectablePonds.find((x) => String(x.id) === String(formPondId));
+    return p ? pondChoiceLabel(p) : pondChoiceLabel(activePond);
+  }, [formPondId, selectablePonds, activePond]);
 
   const openNew = () => {
-    setForm(emptyForm(pond, selectedCycleId || ''));
+    const p = activePond || pond;
+    const cycles = normalizePondCycles(p);
+    setFormCycles(cycles);
+    setForm(emptyForm(p, selectedCycleId || pickActiveCycle(cycles)?.id));
     setFormOpen(true);
     setError('');
   };
@@ -126,6 +238,7 @@ export default function PondLabTestPanel({
   const openEdit = (row) => {
     setForm({
       id: row.id,
+      pond_id: row.pond_id ? String(row.pond_id) : String(activePond?.id || ''),
       pond_cycle_id: row.pond_cycle_id != null ? String(row.pond_cycle_id) : '',
       report_code: row.report_code || '',
       lab_name: row.lab_name || DEFAULT_LAB_NAME,
@@ -141,6 +254,45 @@ export default function PondLabTestPanel({
     setError('');
   };
 
+  const handleFormPondChange = async (pondId) => {
+    if (!pondId || form.id) return;
+    setError('');
+    try {
+      const resolved = await resolvePondWithCycles(pondId, selectablePonds);
+      if (!resolved.pond) return;
+      setFormCycles(resolved.cycles);
+      setForm((prev) => ({
+        ...prev,
+        ...autoFieldsFromPond(resolved.pond, pickActiveCycle(resolved.cycles)?.id),
+        report_code: prev.report_code,
+        lab_name: prev.lab_name,
+        customer_name: prev.customer_name,
+        sample_received_date: prev.sample_received_date,
+        result_date: prev.result_date,
+        analytes: prev.analytes,
+        notes: prev.notes,
+      }));
+      if (String(activePond?.id) !== String(pondId)) {
+        setActivePond(resolved.pond);
+        setActiveCycles(resolved.cycles);
+        onActivePondChange?.(resolved.pond);
+      }
+    } catch (e) {
+      setError(formatSupabaseError(e));
+    }
+  };
+
+  const handleFormCycleChange = (cycleId) => {
+    const c = cyclesForForm.find((x) => String(x.id) === String(cycleId));
+    const p =
+      selectablePonds.find((x) => String(x.id) === String(form.pond_id || activePond?.id)) || activePond;
+    setForm((prev) => ({
+      ...prev,
+      pond_cycle_id: cycleId,
+      sample_info: c && p ? sampleInfoForPond(p) : prev.sample_info,
+    }));
+  };
+
   const setAnalyteResult = (key, value) => {
     setForm((prev) => ({
       ...prev,
@@ -151,7 +303,12 @@ export default function PondLabTestPanel({
   };
 
   const handleSave = async () => {
-    if (!canEditDelete || !pond?.id) return;
+    if (!canEditDelete) return;
+    const savePondId = form.pond_id || activePond?.id;
+    if (!savePondId) {
+      setError('Chọn ao nuôi.');
+      return;
+    }
     if (!form.result_date) {
       setError('Nhập ngày trả kết quả.');
       return;
@@ -160,7 +317,7 @@ export default function PondLabTestPanel({
     setError('');
     try {
       const payload = {
-        pond_id: pond.id,
+        pond_id: savePondId,
         pond_cycle_id: form.pond_cycle_id && form.pond_cycle_id !== '__none__' ? form.pond_cycle_id : null,
         report_code: form.report_code?.trim() || null,
         lab_name: form.lab_name?.trim() || DEFAULT_LAB_NAME,
@@ -176,6 +333,9 @@ export default function PondLabTestPanel({
         await base44.entities.PondLabTest.update(form.id, payload);
       } else {
         await base44.entities.PondLabTest.create(payload);
+      }
+      if (String(activePond?.id) !== String(savePondId)) {
+        await applyActivePond(savePondId);
       }
       setFormOpen(false);
       await loadRecords();
@@ -204,17 +364,38 @@ export default function PondLabTestPanel({
   return (
     <div className={cn('space-y-4', compact && 'space-y-3')}>
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
+        <div className="flex-1 min-w-0 space-y-2">
           <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
             <FlaskConical className="w-4 h-4 text-emerald-600" />
             Kiểm nghiệm kháng sinh
           </h3>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            Phiếu kết quả phòng lab (15 chỉ tiêu LC-MS/MS) — theo từng ao
-          </p>
+          {showPondPicker ? (
+            <div className="max-w-xl">
+              <Label className="text-xs text-muted-foreground">Ao nuôi (xem phiếu &amp; tạo mới)</Label>
+              <Select
+                value={activePond?.id ? String(activePond.id) : undefined}
+                onValueChange={(v) => void applyActivePond(v)}
+              >
+                <SelectTrigger className="mt-1 h-auto min-h-9 py-2 text-left">
+                  <SelectValue placeholder="Chọn ao nuôi…">{pondChoiceLabel(activePond)}</SelectValue>
+                </SelectTrigger>
+                <SelectContent className="max-w-[min(96vw,36rem)]">
+                  {selectablePonds.map((p) => (
+                    <SelectItem key={String(p.id)} value={String(p.id)} className="whitespace-normal">
+                      {pondChoiceLabel(p)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Ao {activePond?.code || pond?.code || '—'} · Phiếu kết quả phòng lab (15 chỉ tiêu LC-MS/MS)
+            </p>
+          )}
         </div>
         {canEditDelete ? (
-          <Button type="button" size="sm" className="gap-1.5" onClick={openNew}>
+          <Button type="button" size="sm" className="gap-1.5 shrink-0" onClick={openNew}>
             <Plus className="w-3.5 h-3.5" />
             Thêm phiếu
           </Button>
@@ -232,6 +413,28 @@ export default function PondLabTestPanel({
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="sm:col-span-2">
+              <Label className="text-xs">Ao nuôi *</Label>
+              {form.id ? (
+                <p className="mt-1 text-sm font-semibold text-foreground py-2">{formPondLabel}</p>
+              ) : (
+                <Select value={formPondId || undefined} onValueChange={(v) => void handleFormPondChange(v)}>
+                  <SelectTrigger className="mt-1 h-auto min-h-9 py-2 text-left">
+                    <SelectValue placeholder="Chọn ao nuôi…">{formPondLabel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent className="max-w-[min(96vw,36rem)]">
+                    {selectablePonds.map((p) => (
+                      <SelectItem key={String(p.id)} value={String(p.id)} className="whitespace-normal">
+                        {pondChoiceLabel(p)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+              <p className="text-[11px] text-muted-foreground mt-1">
+                Chọn ao → tự điền thông tin mẫu, địa chỉ và chu kỳ tương ứng.
+              </p>
+            </div>
             <div>
               <Label className="text-xs">Mã phiếu / Code</Label>
               <Input
@@ -263,7 +466,7 @@ export default function PondLabTestPanel({
                 className="mt-1 h-9"
                 value={form.sample_info}
                 onChange={(e) => setForm((p) => ({ ...p, sample_info: e.target.value }))}
-                placeholder="Mẫu cá – Hộ nuôi, ao …"
+                placeholder="Mẫu cá – Hộ nuôi, mã ao …"
               />
             </div>
             <div className="sm:col-span-2">
@@ -274,12 +477,12 @@ export default function PondLabTestPanel({
                 onChange={(e) => setForm((p) => ({ ...p, address: e.target.value }))}
               />
             </div>
-            {cycles.length > 0 ? (
+            {cyclesForForm.length > 0 ? (
               <div className="sm:col-span-2">
                 <Label className="text-xs">Chu kỳ (tuỳ chọn)</Label>
                 <Select
                   value={selectedCycleValue}
-                  onValueChange={(v) => setForm((p) => ({ ...p, pond_cycle_id: v === '__none__' ? '' : v }))}
+                  onValueChange={(v) => handleFormCycleChange(v === '__none__' ? '' : v)}
                 >
                   <SelectTrigger className="mt-1 h-auto min-h-9 py-2 text-left">
                     <SelectValue placeholder="Chọn chu kỳ…">{selectedCycleTriggerLabel}</SelectValue>
@@ -382,7 +585,9 @@ export default function PondLabTestPanel({
         {loading ? (
           <p className="text-sm text-muted-foreground p-4">Đang tải…</p>
         ) : records.length === 0 ? (
-          <p className="text-sm text-muted-foreground p-4">Chưa có phiếu kiểm nghiệm cho ao này.</p>
+          <p className="text-sm text-muted-foreground p-4">
+            Chưa có phiếu kiểm nghiệm cho ao {activePond?.code || 'này'}.
+          </p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm min-w-[640px]">
